@@ -23,7 +23,8 @@ from typing import Any, Dict, Optional
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import gateway_trust_env, BasePlatformAdapter, SendResult
 from gateway.platforms.event import MessageEvent, MessageType
-from gateway.platforms.helpers import MessageDeduplicator, redact_phone, send_chunks, strip_markdown
+from gateway.platforms.helpers import (
+    MessageDeduplicator, rate_limited_result, redact_phone, send_chunks, strip_markdown)
 from gateway.platforms._shared import (
     env_is_connected as _env_is_connected, get_scoped_secret as _get_scoped_secret, secrets_match, send_error
 )
@@ -171,6 +172,9 @@ class SmsAdapter(BasePlatformAdapter):
         async def _send_one(chunk: str) -> SendResult:
             try:
                 async with session.post(url, data=_twilio_form(self._from_number, chat_id, chunk), headers=headers) as resp:
+                    if resp.status == 429:
+                        logger.warning("[sms] send to %s rate limited", redact_phone(chat_id))
+                        return rate_limited_result("Twilio", resp.headers)
                     body = await resp.json()
                     if resp.status >= 400:
                         error_msg = body.get("message", str(body))

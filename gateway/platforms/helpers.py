@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Iterator, MutableMapping, Optional
 from urllib.parse import urljoin, urlsplit
 from agent.async_utils import consume_detached_task_result
+from agent.retry_utils import parse_retry_after_seconds
 from gateway.platforms.event import MessageEvent
 from hermes_cli.sizefmt import format_bytes
 from utils import atomic_json_write, publish_new_file
@@ -484,6 +485,19 @@ class ThreadParticipationTracker:
     def clear(self) -> None:
         with self._lock:
             self._threads.clear()
+
+
+def rate_limited_result(platform: str, headers: Any) -> Any:
+    """The failed ``SendResult`` of a send the platform refused with HTTP 429.
+
+    ``_send_with_retry`` waits ``retry_after`` (the response's ``Retry-After``) before it retries, and the
+    delivery ledger reads the same wait from ``flood_control:<seconds>``. With no readable wait the error
+    still classifies as a rate limit, so the send backs off instead of going out again as plain text.
+    """
+    from gateway.platforms.base import SendResult
+    wait = parse_retry_after_seconds(headers)
+    error = f"{platform} rate limit (HTTP 429)" if wait is None else f"flood_control:{wait:g}"
+    return SendResult(success=False, error=error, retry_after=wait, error_kind="rate_limited")
 
 
 async def send_chunks(chunks: list, send_one) -> Any:

@@ -46,7 +46,7 @@ from agent.i18n import t
 from gateway.platforms.base import (
     BasePlatformAdapter, ExecApprovalPrompt, SendResult, approval_expired_text, approval_kind_scope, transcode_to_ogg_opus)
 from gateway.platforms.base_exec_approval import ea_header_text
-from gateway.platforms.helpers import bounded_put, caption_is_command
+from gateway.platforms.helpers import bounded_put, caption_is_command, rate_limited_result
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.platforms.whatsapp_common import WhatsAppBehaviorMixin, _get_wsecret
 from gateway.platforms.access_policy_mixin import OPTIN_TRUTHY as _OPTIN_TRUTHY
@@ -351,17 +351,19 @@ class WhatsAppCloudAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
         code = err.get("code")
         return f"graph error {code} (HTTP {resp.status_code}): {message}" if code is not None else f"HTTP {resp.status_code}: {message}"
 
-    async def _post_messages(self, payload: dict[str, Any], *, fail_log: str, reject_log: str, reject_args: tuple = ()) -> tuple[list, Optional[str]]:
-        """POST one /messages payload. Returns ``(response messages[], None)`` or ``([], error)``."""
+    async def _post_messages(self, payload: dict[str, Any], *, fail_log: str, reject_log: str, reject_args: tuple = ()) -> tuple[list, Optional[SendResult]]:
+        """POST one /messages payload. Returns ``(response messages[], None)`` or ``([], failed result)``."""
         try:
             resp = await self._http_client.post(self._graph_url("messages"), headers=self._auth_headers(), json=payload)
         except Exception as exc:
             logger.exception(fail_log)
-            return [], str(exc) or type(exc).__name__
+            return [], SendResult(success=False, error=str(exc) or type(exc).__name__)
         if resp.status_code != 200:
             error_msg = self._response_error(resp)
             logger.warning(reject_log, resp.status_code, *reject_args, error_msg)
-            return [], error_msg
+            if resp.status_code == 429:
+                return [], rate_limited_result("WhatsApp Cloud", resp.headers)
+            return [], SendResult(success=False, error=error_msg)
         try:
             return resp.json().get("messages") or [], None
         except Exception:
@@ -371,8 +373,8 @@ class WhatsAppCloudAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
         """``_post_messages`` → SendResult with the first returned message id; guards disconnected state."""
         if self._http_client is None:
             return SendResult(success=False, error="Not connected")
-        ids, err = await self._post_messages(payload, **log_kwargs)
-        return SendResult(success=False, error=err) if err is not None else SendResult(success=True, message_id=ids[0].get("id") if ids else None)
+        ids, failed = await self._post_messages(payload, **log_kwargs)
+        return failed if failed is not None else SendResult(success=True, message_id=ids[0].get("id") if ids else None)
 
     @staticmethod
     def _outbound_payload(chat_id: str, kind: str, block: Any, reply_to: Optional[str]) -> dict[str, Any]:
@@ -395,13 +397,13 @@ class WhatsAppCloudAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
             payload = self._outbound_payload(
                 chat_id, "text", {"body": chunk, "preview_url": True}, reply_to if idx == 0 else None
             )
-            ids, err = await self._post_messages(
+            ids, failed = await self._post_messages(
                 payload,
                 fail_log="[whatsapp_cloud] send failed",
                 reject_log="[whatsapp_cloud] send rejected (status=%d): %s",
             )
-            if err is not None:
-                return SendResult(success=False, error=err)
+            if failed is not None:
+                return failed
             last_message_id = ids[0].get("id") if ids else last_message_id
         # Index (chat_id, wamid) → text: Meta's inbound ``context`` carries only the
         # quoted message's id, so this is how replies to our messages resolve text.

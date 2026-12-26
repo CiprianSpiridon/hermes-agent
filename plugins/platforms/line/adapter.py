@@ -45,7 +45,7 @@ from gateway.platforms.base import (
     cache_audio_from_bytes_async, cache_document_from_bytes_async, cache_image_from_bytes_async,
     cache_video_from_bytes_async,
 )
-from gateway.platforms.helpers import MessageDeduplicator, cancel_task
+from gateway.platforms.helpers import MessageDeduplicator, cancel_task, rate_limited_result
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.config import Platform
 
@@ -222,6 +222,14 @@ def _allowed_for_source(
     return bool(sid) and sid in {"dm": user_ids, "group": group_ids, "room": room_ids}[chat_type]
 
 
+class _LineRateLimited(RuntimeError):
+    """LINE answered 429; ``result`` is the failed send carrying the wait it asked for."""
+
+    def __init__(self, label: str, headers: Any) -> None:
+        super().__init__(f"LINE {label} 429: rate limit")
+        self.result: SendResult = rate_limited_result("LINE", headers)
+
+
 class _LineClient:
     """Thin aiohttp wrapper around the LINE Messaging API (no ``line-bot-sdk`` dependency)."""
 
@@ -238,6 +246,8 @@ class _LineClient:
     async def _post_messages(self, url: str, label: str, payload: dict[str, Any]) -> None:
         async with self._session(self._timeout) as session:
             async with session.post(url, headers=self._headers, json=payload) as resp:
+                if resp.status == 429:
+                    raise _LineRateLimited(label, resp.headers)
                 if resp.status >= 400:
                     body = await resp.text()
                     raise RuntimeError(f"LINE {label} {resp.status}: {body[:200]}")
@@ -909,7 +919,7 @@ class LineAdapter(BasePlatformAdapter):
                 shown = describe_proxy_error(exc, env_proxy_for_redaction(LINE_PUSH_URL, trust_env=gateway_trust_env())) or str(exc)  # the text may echo the proxy URL
                 if i > 0 or text:
                     logger.log(logging.WARNING if i > 0 else logging.ERROR, "LINE: push %s failed: %s", "for follow-up batch" if i > 0 else "send", shown)
-                return SendResult(success=False, error=shown)
+                return exc.result if isinstance(exc, _LineRateLimited) else SendResult(success=False, error=shown)
         return SendResult(success=True, message_id=None)
 
 

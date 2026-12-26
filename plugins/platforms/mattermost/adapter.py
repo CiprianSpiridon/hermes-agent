@@ -22,7 +22,7 @@ from urllib.parse import unquote as _unquote
 from typing import Any, Dict, List, Optional, Tuple
 
 from gateway.config import Platform, PlatformConfig
-from gateway.platforms.helpers import MessageDeduplicator
+from gateway.platforms.helpers import MessageDeduplicator, rate_limited_result
 from gateway.platforms.helpers import cancel_task, authorization_ready
 from gateway.platforms.base import gateway_trust_env, BasePlatformAdapter, SendResult
 from gateway.platforms.event import MessageEvent, MessageType
@@ -128,6 +128,7 @@ class MattermostAdapter(BasePlatformAdapter):
             config.extra.get("reply_mode", "") or _get_scoped_secret("MATTERMOST_REPLY_MODE", "off")).lower()
         self._last_post_status: Optional[int] = None  # POST-only, read by the broken-thread-root fallback
         self._last_post_error: str = ""
+        self._last_post_limited: Optional[SendResult] = None  # set when the last POST answered 429
         self._user_is_bot_cache: dict[str, tuple[float, bool]] = {}
         self._dedup = MessageDeduplicator()
 
@@ -165,7 +166,7 @@ class MattermostAdapter(BasePlatformAdapter):
         return {"Authorization": f"Bearer {self._token}"}
 
     async def _api(self, method: str, path: str, payload: Optional[dict[str, Any]] = None) -> dict[str, Any]:
-        """{method} /api/v4/{path}; POST also records _last_post_status/_last_post_error."""
+        """{method} /api/v4/{path}; POST also records _last_post_status/_last_post_error/_last_post_limited."""
         import aiohttp
         if ".." in path:
             logger.error("MM API path traversal blocked: %s", path)
@@ -173,7 +174,7 @@ class MattermostAdapter(BasePlatformAdapter):
         url = f"{self._base_url}/api/v4/{path.lstrip('/')}"
         is_post = method == "POST"
         if is_post:
-            self._last_post_status, self._last_post_error = None, ""
+            self._last_post_status, self._last_post_error, self._last_post_limited = None, "", None
         kwargs: dict[str, Any] = {"headers": self._headers()}
         if payload is not None:
             kwargs["json"] = payload
@@ -183,6 +184,8 @@ class MattermostAdapter(BasePlatformAdapter):
             async with getattr(self._session, method.lower())(url, **kwargs) as resp:
                 if is_post:
                     self._last_post_status = resp.status
+                    if resp.status == 429:
+                        self._last_post_limited = rate_limited_result("Mattermost", resp.headers)
                 if resp.status >= 400:
                     body = await resp.text()
                     if is_post:
@@ -241,8 +244,8 @@ class MattermostAdapter(BasePlatformAdapter):
 
     async def _post_with_file(self, chat_id: str, file_id: str, caption: Optional[str], reply_to: Optional[str],
                               metadata: _Metadata) -> SendResult:
-        return _post_result(await self._post_message(chat_id, caption or "", reply_to, metadata, [file_id]),
-                            _POST_WITH_FILE_ERROR)
+        data = await self._post_message(chat_id, caption or "", reply_to, metadata, [file_id])
+        return self._last_post_limited or _post_result(data, _POST_WITH_FILE_ERROR)
 
     async def _upload_file(self, channel_id: str, file_data: bytes, filename: str,
                            content_type: str = "application/octet-stream") -> Optional[str]:
@@ -309,7 +312,8 @@ class MattermostAdapter(BasePlatformAdapter):
             return SendResult(success=True)
         result = SendResult(success=True)
         for chunk in self.truncate_message(self.format_message(content), MAX_POST_LENGTH):
-            result = _post_result(await self._post_message(chat_id, chunk, reply_to, metadata), "Failed to create post")
+            data = await self._post_message(chat_id, chunk, reply_to, metadata)
+            result = self._last_post_limited or _post_result(data, "Failed to create post")
             if not result.success:
                 break
         return result
