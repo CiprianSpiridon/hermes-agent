@@ -303,12 +303,17 @@ def _voice_reasoning(agent: Any, effort: Optional[dict[str, Any]]) -> Optional[d
     return {"enabled": True, "effort": lowest} if lowest else effort
 
 
+# Marks a field the agent did not have when the voice route bound. Readers default such a field with
+# ``getattr(agent, name, default)``, so it is removed again on restore: a None would hide that default.
+_ABSENT = object()
+
+
 def _capture(agent: Any) -> dict[str, Any]:
     from agent.primary_runtime_snapshot import _build_primary_runtime_snapshot
     return {
         "snapshot": _build_primary_runtime_snapshot(agent, agent.api_mode),
         "cached_system_prompt": getattr(agent, "_cached_system_prompt", None),
-        **{name: getattr(agent, name, None) for name in _EXTRA_FIELDS},
+        **{name: getattr(agent, name, _ABSENT) for name in _EXTRA_FIELDS},
     }
 
 
@@ -316,7 +321,10 @@ def _reinstall(agent: Any, state: dict[str, Any]) -> None:
     from agent.route_binding import reinstall_runtime_snapshot
     reinstall_runtime_snapshot(agent, state["snapshot"])
     for name in _EXTRA_FIELDS:
-        setattr(agent, name, state[name])
+        if state[name] is not _ABSENT:
+            setattr(agent, name, state[name])
+        elif hasattr(agent, name):
+            delattr(agent, name)
 
 
 def _warn_once(agent: Any, target: dict[str, Any], reason: str) -> None:
