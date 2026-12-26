@@ -6,7 +6,8 @@ the group's roster, or its home deleted) never confirms: its daemon's source att
 member, so waiting would hold Disband forever. The turn then settles only on proof that no agent
 can run it: every home the profile was served from has no live gateway owner. With neither a
 roster entry nor a recorded home (a turn dispatched before homes were recorded) that home is
-unknown, so the turn is kept. Discovery answers
+unknown, so the turn is kept, unless this host deleted the profile (its tombstone is there and its
+home is not): nothing is left that could run the turn. Discovery answers
 ``absent`` only with no control socket, no multiplexer serving the home, and no holder of its
 ``gateway.lock``, which a daemon keeps until its process exits. A daemon that is alive but does
 not answer keeps the turn, and so does a profile still served here: only its daemon's Stop decides.
@@ -82,12 +83,27 @@ def _served_here(home):
     return home.is_dir() and not (named_profile_home(home) is not None and named_profile_is_deleted(home))
 
 
+def _deleted_here(service, profile):
+    """Whether this host deleted *profile*: its home under this root's ``profiles/`` carries the delete
+    tombstone, has no directory, and no gateway owns it. No daemon can then run or confirm the turn."""
+    from hermes_cli.gateway_runtime import discover_gateway_endpoint
+    from hermes_cli.gateway_runtime_multiplex import multiplexer_root_for
+    from hermes_constants import named_profile_is_deleted
+    if profile == 'default':
+        return False
+    own = Path(service.authority.profile_id)
+    home = (multiplexer_root_for(own) or own) / 'profiles' / profile
+    return (named_profile_is_deleted(home) and not home.exists()
+            and discover_gateway_endpoint(home).state == 'absent')
+
+
 def _home_unknown(service, room_id, task, served):
     from gateway.session_persistence import authority_persistence
     from tui_gateway.hosted_room_service import task_member_id
     member, store = task_member_id(task), authority_persistence(service.authority)
     return (served is None and not _recorded_homes(store, room_id, member)
-            and stopping_attempt_home(store, room_id, member, task) is None)
+            and stopping_attempt_home(store, room_id, member, task) is None
+            and not _deleted_here(service, task['payload']['target_profile']))
 
 
 def unknown_home_refusal(service, room_id, deferred):
