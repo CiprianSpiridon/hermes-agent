@@ -8,6 +8,7 @@ refs read ``os.environ`` without importing it.
 from __future__ import annotations
 
 import functools
+import importlib
 import os
 import sys
 from contextlib import contextmanager, nullcontext
@@ -38,6 +39,13 @@ def refs_read_from(env: Mapping[str, str]) -> Iterator[None]:
         _STAGED_ENVIRON.reset(token)
 
 
+def _loaded_secret_scope() -> Any:
+    """``agent.secret_scope`` if this process loaded it, else None. ``sys.modules`` holds a module from the
+    start of its import, so go through the import system: it waits for a thread still running the module body."""
+    name = "agent.secret_scope"
+    return importlib.import_module(name) if name in sys.modules else None
+
+
 def _env_ref_lookup(name: str) -> Optional[str]:
     """Resolve the env var behind a ``${VAR}`` / ``${env:VAR}`` ref — plain ``os.environ`` outside
     a profile secret scope (legacy behavior for the default profile).
@@ -47,7 +55,7 @@ def _env_ref_lookup(name: str) -> Optional[str]:
     another home: cron recovery, log routing, sqlite settings) takes that profile's own value, and a name it
     does not hold stays unexpanded like ``get_secret`` fails closed, never the launch value (#133044, #141266).
     Globals still read ``os.environ``."""
-    ss = sys.modules.get("agent.secret_scope")
+    ss = _loaded_secret_scope()
     if ss is None or ss.current_secret_scope() is None:
         if ss is not None and ss.is_multiplex_active() and not is_global_env(name) and (
                 ss.override_names_routed_home()):
@@ -68,7 +76,7 @@ def one_override_scope_per_read(read: _F) -> _F:
 
     @functools.wraps(read)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
-        ss = sys.modules.get("agent.secret_scope")
+        ss = _loaded_secret_scope()
         with ss.override_scope_read() if ss is not None else nullcontext():
             return read(*args, **kwargs)
 
